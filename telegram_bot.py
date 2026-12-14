@@ -1,8 +1,10 @@
 import asyncio
 import logging
 import os
+from datetime import datetime, time
+from zoneinfo import ZoneInfo
+
 from dotenv import load_dotenv
-import logging
 
 import pandas as pd
 
@@ -19,7 +21,7 @@ from telegram import Update
 from telegram.error import NetworkError
 from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, filters, ContextTypes
 
-from finmodeling.calendar import find_next_first_friday
+from finmodeling.calendar import is_first_friday
 from finmodeling.database import bank_get_all, create_bank_table, initialize_portfolio, retrieve_admins
 from finmodeling.management import calculate_aggregate_performance, calculate_performance, compute_portfolio_history, \
     build_purchase_events
@@ -38,6 +40,23 @@ BANK_DEDUCT = 9
 
 ADMIN_IDS = retrieve_admins()
 FRACTIONABLE_ASSETS = ["VOO"]
+
+# Automatic month summary: sent at 06:00 Chicago time on the first Friday of each month.
+SUMMARY_TIMEZONE = ZoneInfo("America/Chicago")
+SUMMARY_TIME = time(hour=6, minute=0, tzinfo=SUMMARY_TIMEZONE)
+PTB_FRIDAY = 5  # JobQueue.run_daily days: Sunday == 0 ... Saturday == 6
+
+
+def read_summary_chat_id() -> int | None:
+    """Chat that receives the automatic month summary (your Telegram user ID for a DM)."""
+    raw = os.getenv("SUMMARY_CHAT_ID")
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        logger.error(f"SUMMARY_CHAT_ID must be an integer, got {raw!r}")
+        return None
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
@@ -80,13 +99,12 @@ async def portfolio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 os.remove(path)
 
 
-async def bank_show(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_id = update.effective_user.id
+async def build_bank_message(user_id: int) -> str:
+    """Build the HTML bank-balances message for a user."""
     rows = await asyncio.to_thread(bank_get_all, user_id)
 
     if not rows:
-        await update.message.reply_text("Your bank is empty. Use /deposit to add funds.")
-        return
+        return "Your bank is empty. Use /deposit to add funds."
 
     lines = ["<b>Bank balances:</b>\n"]
 
@@ -122,34 +140,54 @@ async def bank_show(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 f"→ buy {whole_shares} share(s), ${remainder:.2f} remaining"
             )
 
-    await update.message.reply_text("\n".join(lines), parse_mode='HTML')
+    return "\n".join(lines)
 
 
-async def month_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text("Fetching data... Please wait.")
+async def bank_show(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = await build_bank_message(update.effective_user.id)
+    await update.message.reply_text(message, parse_mode='HTML')
 
+
+async def build_month_summary(user_id: int) -> list[str]:
+    """Build the HTML messages that make up the month summary for a user."""
     try:
         current_price = await asyncio.to_thread(find_current_price, "VOO")
         previous_price = await asyncio.to_thread(find_previous_price, "VOO")
     except Exception as e:
         logger.error(f"Could not fetch the info for VOO: {e}", exc_info=True)
-        await update.message.reply_text("Failed to retrieve price data for VOO.")
-        return
+        return ["Failed to retrieve price data for VOO."]
 
     percentage_change = round(((current_price - previous_price) / previous_price) * 100, 2)
-
-    next_first_friday = find_next_first_friday()
 
     summary_message = (
         f"Hello, Boss. It is time to make another deposit.\n"
         f"\nFor your information, VOO rose {percentage_change:.2f}%."
-        f"\nThe next first Friday of the month will be {next_first_friday.strftime('%Y-%m-%d')}. You can set up a reminder on that day."
     )
-    await update.message.reply_text(summary_message, parse_mode='HTML')
 
     # Since bank exists for the monthly purchases, let's just use it
-    # in the monthly summary command, and not create something new.
-    await bank_show(update, context)
+    # in the monthly summary, and not create something new.
+    return [summary_message, await build_bank_message(user_id)]
+
+
+async def month_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text("Fetching data... Please wait.")
+
+    for message in await build_month_summary(update.effective_user.id):
+        await update.message.reply_text(message, parse_mode='HTML')
+
+
+async def scheduled_month_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Daily Friday job: send the month summary if today is the first Friday of the month."""
+    today = datetime.now(SUMMARY_TIMEZONE).date()
+    if not is_first_friday(today):
+        return
+
+    chat_id = context.job.chat_id
+    logger.info(f"Sending automatic month summary to chat {chat_id}")
+    # In a private chat the chat ID equals the user ID, so the bank lookup uses it too.
+    for message in await build_month_summary(chat_id):
+        await context.bot.send_message(chat_id=chat_id, text=message, parse_mode='HTML')
+
 
 async def history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
@@ -247,6 +285,22 @@ def main():
     application.add_handler(CommandHandler("portfolio", portfolio, filters=filters.User(user_id=ADMIN_IDS)))
     application.add_handler(CommandHandler("month_summary", month_summary, filters=filters.User(user_id=ADMIN_IDS)))
     application.add_handler(CommandHandler("history", history, filters=filters.User(user_id=ADMIN_IDS)))
+
+    summary_chat_id = read_summary_chat_id()
+    if summary_chat_id is None:
+        logger.warning("SUMMARY_CHAT_ID is not set; the automatic month summary is disabled.")
+    elif application.job_queue is None:
+        logger.error("JobQueue is unavailable (install python-telegram-bot[job-queue]); "
+                     "the automatic month summary is disabled.")
+    else:
+        application.job_queue.run_daily(
+            scheduled_month_summary,
+            time=SUMMARY_TIME,
+            days=(PTB_FRIDAY,),
+            chat_id=summary_chat_id,
+            name="first_friday_month_summary",
+        )
+        logger.info(f"Automatic month summary scheduled: first Friday of each month at {SUMMARY_TIME:%H:%M} {SUMMARY_TIMEZONE.key}")
 
     async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         if isinstance(context.error, NetworkError):
