@@ -17,5 +17,9 @@ So far, the project became more than stock analysis, and now it includes the cod
     returns of the portfolio, and a table with the numeric values for each of the positions.
   - All the data regarding portfolio is stored at the MySQL database.
   - For security purposes, the bot will only answer to the admin users. 
+  - On the first Friday of every month at 06:00 (America/Chicago), the bot automatically sends the
+    `/month_summary` report. Set `SUMMARY_CHAT_ID` in the environment (`.env`) to the Telegram chat that
+    should receive it — for a direct message this is your own Telegram user ID. If it is not set, the
+    automatic summary is disabled and `/month_summary` still works on demand.
 
 The project also contains the Dockerfile for the usage of the Telegram bot.
